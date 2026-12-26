@@ -1,0 +1,49 @@
+services:
+  - type: web
+    name: tomato-live-api
+    env: docker
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: tomato-live-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: redis
+          name: tomato-live-redis
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: PAYMENT_WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test
+      - key: ENABLE_EVAL_HOOKS
+        value: "true"
+      - key: ADMIN_EMAIL
+        value: admin@tomato.live
+      - key: ADMIN_PASSWORD
+        value: Admin@123
+      - key: APP_ENV
+        value: production
+      - key: CORS_ORIGINS
+        value: '["https://tomato-live.onrender.com","https://tomato-live-frontend.onrender.com"]'
+    healthCheckPath: /health
+
+  - type: web
+    name: tomato-live-frontend
+    env: docker
+    dockerfilePath: ./frontend/Dockerfile
+    dockerContext: ./frontend
+    buildArgs:
+      - key: VITE_API_URL
+        value: https://tomato-live-api.onrender.com/api
+
+databases:
+  - name: tomato-live-db
+    databaseName: tomato_live
+    plan: starter
+
+  - name: tomato-live-redis
+    type: redis
+    plan: starter
