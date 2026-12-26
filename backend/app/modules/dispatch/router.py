@@ -77,7 +77,7 @@ async def accept_offer(
     if offer_peek_obj.status == "ACCEPTED" and offer_peek_obj.rider_id == rider_id:
         order_result = await db.execute(select(Order).where(Order.id == order_id))
         order = order_result.scalar_one_or_none()
-        return {"message": "Offer already accepted", "order_id": order_id, "status": order.status if order else "UNKNOWN"}
+        return {"message": "Offer already accepted", "order_id": order_id, "rider_assigned": True, "status": order.status if order else "UNKNOWN"}
 
     # Lock in fixed order: order -> rider -> offer
     order_result = await db.execute(
@@ -128,16 +128,15 @@ async def accept_offer(
     if rider.active_count + rider.reserved_count > rider.capacity:
         raise HTTPException(409, "Rider at capacity")
 
-    # Accept: convert reserved slot to active
+    # Accept: assign rider, keep order at READY (rider picks up → PICKED_UP separately)
     offer.status = "ACCEPTED"
     offer.updated_at = datetime.now(timezone.utc)
 
     order.rider_id = rider_id
-    order.status = "ACCEPTED"
-    order.accepted_at = datetime.now(timezone.utc)
+    # Order stays READY — the state machine READY→PICKED_UP is the rider's next action
     order.updated_at = datetime.now(timezone.utc)
 
-    # reserved -> active
+    # reserved -> active slot
     if rider.reserved_count > 0:
         rider.reserved_count -= 1
     rider.active_count += 1
@@ -154,7 +153,7 @@ async def accept_offer(
     # Timeline
     timeline = OrderTimeline(
         order_id=order_id,
-        status="ACCEPTED",
+        status="RIDER_ASSIGNED",
         actor_id=user.id,
         actor_role="rider",
         note=f"Rider {rider_id} accepted offer {offer_id}",
@@ -163,9 +162,9 @@ async def accept_offer(
 
     await db.commit()
 
-    await publish_order_event(order_id, {"type": "status_change", "status": "ACCEPTED", "rider_id": rider_id})
+    await publish_order_event(order_id, {"type": "rider_assigned", "rider_id": rider_id, "status": order.status})
 
-    return {"message": "Offer accepted", "order_id": order_id, "status": "ACCEPTED"}
+    return {"message": "Offer accepted", "order_id": order_id, "status": order.status}
 
 
 @router.post("/{rider_id}/offers/{offer_id}/decline")
