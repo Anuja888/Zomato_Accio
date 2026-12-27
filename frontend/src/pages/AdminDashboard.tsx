@@ -56,19 +56,16 @@ export default function AdminDashboard() {
     setLoading(false)
   }
 
-  // Build 7-day trend from real order data or mock shape
-  const trendData = (() => {
-    const days = ['Mon','Tue','Wed','Thu','Fri','Sat','Sun']
-    if (orders.length === 0) return days.map((d,i) => ({ day: d, orders: [120,180,160,210,250,300,270][i] }))
-    return days.map((d,i) => ({ day: d, orders: Math.floor(orders.length / 7 * (0.7 + i * 0.08)) || 0 }))
-  })()
+  // Trend: use real data from stats API (IST timezone, no invented numbers)
+  const trendData = stats?.trend?.length > 0
+    ? stats.trend.map((t: any) => ({
+        day: new Date(t.date + 'T00:00:00+05:30').toLocaleDateString('en-IN', { weekday: 'short', timeZone: 'Asia/Kolkata' }),
+        orders: t.orders,
+      }))
+    : [{ day: 'No data', orders: 0 }]
 
-  const topAreas = [
-    { name: 'Banjara Hills', pct: 32 },
-    { name: 'Madhapur',      pct: 28 },
-    { name: 'Gachibowli',    pct: 22 },
-    { name: 'Kondapur',      pct: 18 },
-  ]
+  // Top areas: from stats API, computed from real delivery coordinates
+  const topAreas = stats?.top_areas || []
 
   return (
     <div className="flex h-screen bg-bg overflow-hidden">
@@ -144,10 +141,10 @@ export default function AdminDashboard() {
               {/* KPI cards */}
               <div className="grid grid-cols-2 xl:grid-cols-4 gap-4">
                 {[
-                  { label: 'Total Orders',      value: stats?.total_orders?.toLocaleString() ?? '—',   icon: '📦', change: '+12%',  up: true },
-                  { label: 'Success Rate',       value: stats ? `${stats.success_rate}%` : '—',         icon: '✅', change: '+0.5%', up: true },
-                  { label: 'Avg Dispatch Time',  value: stats ? `${(stats.avg_dispatch_seconds/60).toFixed(1)} min` : '—', icon: '⚡', change: '-0.3', up: true },
-                  { label: 'Revenue',            value: stats ? `₹${(stats.total_revenue/100).toLocaleString()}` : '—', icon: '💰', change: '+18%', up: true },
+                  { label: 'Total Orders',  value: stats?.total_orders?.toLocaleString() ?? '—', icon: '📦', change: '', up: true },
+                  { label: 'Success Rate',  value: stats ? `${stats.success_rate}%` : '—',  icon: '✅', change: '', up: true },
+                  { label: 'Avg Dispatch',  value: stats ? `${stats.avg_dispatch_seconds.toFixed(1)}s` : '—', icon: '⚡', change: '', up: true },
+                  { label: 'Revenue',       value: stats ? `₹${(stats.total_revenue/100).toLocaleString()}` : '—', icon: '💰', change: '', up: true },
                 ].map(k => (
                   <div key={k.label} className="card">
                     <div className="flex items-start justify-between mb-3">
@@ -190,10 +187,13 @@ export default function AdminDashboard() {
                 <div className="card">
                   <h3 className="font-bold text-sm mb-4">Top Areas</h3>
                   <div className="space-y-3">
-                    {topAreas.map(a => (
-                      <div key={a.name}>
+                    {topAreas.length === 0 && (
+                      <p className="text-xs text-[#A8A3AD] text-center py-4">No order data yet</p>
+                    )}
+                    {topAreas.map((a: any) => (
+                      <div key={a.zone}>
                         <div className="flex justify-between text-sm mb-1.5">
-                          <span className="text-[#A8A3AD]">{a.name}</span>
+                          <span className="text-[#A8A3AD]">{a.zone}</span>
                           <span className="font-semibold text-white">{a.pct}%</span>
                         </div>
                         <div className="h-1.5 bg-[#2A252E] rounded-full overflow-hidden">
@@ -236,7 +236,7 @@ export default function AdminDashboard() {
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="border-b border-[#2A252E]">
-                      {['Order ID','Status','Total','Customer','Restaurant','Placed At'].map(h => (
+                      {['Order ID','Status','Total','Customer','Restaurant','Placed At','Dispatch'].map(h => (
                         <th key={h} className="text-left py-3 px-4 text-xs font-semibold text-[#A8A3AD] uppercase tracking-wide whitespace-nowrap">{h}</th>
                       ))}
                     </tr>
@@ -247,13 +247,14 @@ export default function AdminDashboard() {
                         <td className="py-3 px-4 font-mono text-xs text-[#A8A3AD]">{o.id.slice(0,13)}…</td>
                         <td className="py-3 px-4"><span className={`badge ${STATUS_COLORS[o.status]||'bg-[#2A252E] text-[#A8A3AD]'}`}>{o.status}</span></td>
                         <td className="py-3 px-4 font-semibold">₹{(o.total/100).toFixed(2)}</td>
-                        <td className="py-3 px-4 text-xs text-[#A8A3AD]">{o.customer_id?.slice(0,8)}…</td>
-                        <td className="py-3 px-4 text-xs text-[#A8A3AD]">{o.restaurant_id?.slice(0,8)}…</td>
-                        <td className="py-3 px-4 text-xs text-[#A8A3AD] whitespace-nowrap">{new Date(o.placed_at).toLocaleString()}</td>
+                        <td className="py-3 px-4 text-xs">{(o as any).customer_name || o.customer_id?.slice(0,8)}</td>
+                        <td className="py-3 px-4 text-xs">{(o as any).restaurant_name || o.restaurant_id?.slice(0,8)}</td>
+                        <td className="py-3 px-4 text-xs text-[#A8A3AD] whitespace-nowrap">{new Date(o.placed_at).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'})}</td>
+                        <td className="py-3 px-4 text-xs text-[#A8A3AD]">{(o as any).dispatch_seconds != null ? `${(o as any).dispatch_seconds}s` : '—'}</td>
                       </tr>
                     ))}
                     {orders.length === 0 && (
-                      <tr><td colSpan={6} className="text-center py-16 text-[#A8A3AD]">No orders yet</td></tr>
+                      <tr><td colSpan={7} className="text-center py-16 text-[#A8A3AD]">No orders yet</td></tr>
                     )}
                   </tbody>
                 </table>

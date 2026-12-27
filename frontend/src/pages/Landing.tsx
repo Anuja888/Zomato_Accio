@@ -67,7 +67,11 @@ export default function Landing() {
 
               <div className="relative w-full max-w-[420px]">
                 {/* main card */}
-                <div className="card shadow-red-glow rounded-2xl overflow-hidden">
+                <div className="relative bg-card border border-border rounded-3xl p-8 shadow-red-glow rounded-2xl overflow-hidden">
+                  {/* Illustration label */}
+                  <div className="absolute top-3 left-3 bg-[#0D0A0E]/80 border border-[#2A252E] rounded-lg px-2 py-0.5">
+                    <p className="text-[9px] text-[#A8A3AD] uppercase tracking-wide">Illustration</p>
+                  </div>
                   {/* dark hero area with rider emoji */}
                   <div className="relative bg-gradient-to-br from-[#1f0a0d] to-[#17141A] rounded-xl p-8 mb-4 flex items-center justify-center min-h-[220px]">
                     {/* road lines */}

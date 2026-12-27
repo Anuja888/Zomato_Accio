@@ -69,7 +69,7 @@ export default function Login() {
 
           <div className="mt-3 bg-[#0D0A0E] border border-[#2A252E] rounded-xl p-3">
             <p className="text-xs text-[#A8A3AD] font-semibold mb-1">Demo credentials</p>
-            <p className="text-xs text-[#A8A3AD]">Admin: <span className="text-white">admin@tomato.live</span> / <span className="text-white">Admin@123</span></p>
+            <p className="text-xs text-[#A8A3AD]">Use credentials from seed data or register a new account below.</p>
           </div>
         </div>
       </div>

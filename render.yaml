@@ -22,8 +22,7 @@ services:
         value: "true"
       - key: ADMIN_EMAIL
         value: admin@tomato.live
-      - key: ADMIN_PASSWORD
-        value: Admin@123
+      # ADMIN_PASSWORD must be set manually in Render dashboard — never committed
       - key: APP_ENV
         value: production
       - key: CORS_ORIGINS

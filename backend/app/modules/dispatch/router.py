@@ -178,6 +178,7 @@ async def accept_offer(
     offer.status = "ACCEPTED"
     offer.updated_at = db_time
     order.rider_id = rider_id
+    order.rider_assigned_at = db_time   # PS: dispatch time = READY → rider assigned
     order.updated_at = db_time
 
     # reserved → active

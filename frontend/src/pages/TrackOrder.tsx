@@ -188,7 +188,7 @@ function MapView({ riderLoc, delivery, restaurant }: any) {
 
       {/* Top right label */}
       <div className="absolute top-2 right-2 bg-[#17141A]/90 border border-[#2A252E] rounded-lg px-3 py-1.5 text-center backdrop-blur-sm">
-        <p className="text-[9px] text-[#A8A3AD] uppercase tracking-wide">Live Map</p>
+        <p className="text-[9px] text-[#A8A3AD] uppercase tracking-wide">Illustration</p>
       </div>
     </div>
   )

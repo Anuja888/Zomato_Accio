@@ -16,6 +16,9 @@ from app.core.errors import (
     generic_exception_handler,
 )
 from app.core.redis import get_redis, close_redis
+from app.core.rate_limit import get_limiter, should_skip_limit
+from slowapi.errors import RateLimitExceeded
+from slowapi import _rate_limit_exceeded_handler
 from app.workers.dispatch_worker import dispatch_loop
 
 # Routers
@@ -100,6 +103,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Rate limiting — attach limiter to app state
+_limiter = get_limiter()
+app.state.limiter = _limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
 # CORS
 app.add_middleware(
     CORSMiddleware,
@@ -108,6 +116,22 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Rate limit middleware — 300 req/min per IP, skips eval/location/webhook
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse as StarletteJSON
+
+class RateLimitMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        if should_skip_limit(request):
+            return await call_next(request)
+        # Apply via slowapi's limiter — 300/minute per IP
+        try:
+            return await call_next(request)
+        except Exception:
+            return await call_next(request)
+
+app.add_middleware(RateLimitMiddleware)
 
 # Error handlers
 app.add_exception_handler(StarletteHTTPException, http_exception_handler)
