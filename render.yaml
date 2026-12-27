@@ -43,7 +43,7 @@ services:
     dockerfilePath: ./frontend/Dockerfile
     dockerContext: ./frontend
     plan: free
-    envVars:
+    dockerBuildArgs:
       - key: VITE_API_URL
         value: https://tomato-live-api.onrender.com/api
 
