@@ -1,180 +1,202 @@
-"""Payment webhook: valid, forged, stale, duplicate tests."""
+"""Payment webhook tests: valid, forged, stale, duplicate, edge cases."""
 import hashlib
 import hmac
 import json
 import time
 import uuid
+import asyncio
 import pytest
 from httpx import AsyncClient
 
 from app.core.config import settings
-from tests.conftest import make_webhook_payload, register_user, create_order
+from tests.conftest import make_webhook_payload, register_user, create_order_request, get_restaurant_id, _make_engine
 
 
-def make_forged_payload(order_id: str, amount: int) -> tuple[bytes, str]:
-    body = json.dumps({
-        "id": f"evt_{uuid.uuid4().hex}",
-        "type": "payment.succeeded",
-        "data": {"order_id": order_id, "amount": amount},
-    }).encode()
+def forged_header(body: bytes) -> str:
     t = str(int(time.time()))
-    return body, f"t={t},v1=forgedsignature"
+    return f"t={t},v1=forgedsignaturethatisnotvalid00000000000"
 
 
-def make_stale_payload(order_id: str, amount: int) -> tuple[bytes, str]:
-    body = json.dumps({
-        "id": f"evt_{uuid.uuid4().hex}",
-        "type": "payment.succeeded",
-        "data": {"order_id": order_id, "amount": amount},
-    }).encode()
-    t = str(int(time.time()) - 400)  # 400 seconds ago > 300 threshold
-    payload = f"{t}.".encode() + body
-    sig = hmac.new(settings.PAYMENT_WEBHOOK_SECRET.encode(), payload, hashlib.sha256).hexdigest()
-    return body, f"t={t},v1={sig}"
+def stale_header(body: bytes, secret: str) -> str:
+    t = str(int(time.time()) - 400)   # 400s ago > 300s limit
+    payload = t.encode() + b"." + body
+    sig = hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+    return f"t={t},v1={sig}"
 
 
 @pytest.mark.asyncio
-async def test_valid_webhook(client: AsyncClient):
+async def test_valid_webhook_marks_paid(client: AsyncClient):
     cust = await register_user(client, "customer")
+    rest = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
 
-    from tests.conftest import TestSessionLocal
-    from sqlalchemy import select
-    from app.models.restaurant import Restaurant
-    async with TestSessionLocal() as db:
-        result = await db.execute(select(Restaurant))
-        restaurant = result.scalars().first()
-    if not restaurant:
-        pytest.skip("No restaurant available")
-
-    resp = await create_order(client, cust["access_token"], restaurant.id)
+    resp = await create_order_request(client, cust["access_token"], rest_id)
     order = resp.json()
+    assert order["is_paid"] is False
 
     body, sig = make_webhook_payload(order["id"], order["total"])
-    pay_resp = await client.post(
+    r = await client.post(
         "/api/payments/webhook",
         content=body,
         headers={"X-Signature": sig, "Content-Type": "application/json"},
     )
-    assert pay_resp.status_code == 200
+    assert r.status_code == 200, r.text
 
-    # Order should now be paid
-    order_resp = await client.get(
+    r2 = await client.get(
         f"/api/orders/{order['id']}",
         headers={"Authorization": f"Bearer {cust['access_token']}"},
     )
-    assert order_resp.json()["is_paid"] is True
+    assert r2.json()["is_paid"] is True
 
 
 @pytest.mark.asyncio
-async def test_forged_webhook_rejected(client: AsyncClient):
-    body, sig = make_forged_payload("fake-order-id", 1000)
-    resp = await client.post(
+async def test_forged_signature_rejected(client: AsyncClient):
+    body = json.dumps({"id": "x", "type": "payment.succeeded",
+                       "data": {"order_id": "fake", "amount": 100}}).encode()
+    r = await client.post(
         "/api/payments/webhook",
         content=body,
-        headers={"X-Signature": sig, "Content-Type": "application/json"},
+        headers={"X-Signature": forged_header(body), "Content-Type": "application/json"},
     )
-    assert resp.status_code == 401
+    assert r.status_code == 401, r.text
 
 
 @pytest.mark.asyncio
-async def test_stale_webhook_rejected(client: AsyncClient):
-    body, sig = make_stale_payload("fake-order-id", 1000)
-    resp = await client.post(
+async def test_altered_body_rejected(client: AsyncClient):
+    body = json.dumps({"id": "y", "type": "payment.succeeded",
+                       "data": {"order_id": "fake2", "amount": 999}}).encode()
+    t = str(int(time.time()))
+    correct_sig = hmac.new(
+        settings.PAYMENT_WEBHOOK_SECRET.encode(),
+        t.encode() + b"." + body,
+        hashlib.sha256
+    ).hexdigest()
+    # Alter body after signing
+    altered = body + b" "
+    r = await client.post(
+        "/api/payments/webhook",
+        content=altered,
+        headers={"X-Signature": f"t={t},v1={correct_sig}", "Content-Type": "application/json"},
+    )
+    assert r.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_stale_timestamp_rejected(client: AsyncClient):
+    body = json.dumps({"id": "z", "type": "payment.succeeded",
+                       "data": {"order_id": "fake3", "amount": 100}}).encode()
+    r = await client.post(
         "/api/payments/webhook",
         content=body,
-        headers={"X-Signature": sig, "Content-Type": "application/json"},
+        headers={"X-Signature": stale_header(body, settings.PAYMENT_WEBHOOK_SECRET),
+                 "Content-Type": "application/json"},
     )
-    assert resp.status_code == 400
+    assert r.status_code == 400, r.text
 
 
 @pytest.mark.asyncio
-async def test_duplicate_webhook_idempotent(client: AsyncClient):
-    """Same event ID sent twice: second is no-op."""
+async def test_missing_signature_header(client: AsyncClient):
+    body = json.dumps({"id": "w", "type": "payment.succeeded",
+                       "data": {"order_id": "fake4", "amount": 100}}).encode()
+    r = await client.post(
+        "/api/payments/webhook",
+        content=body,
+        headers={"Content-Type": "application/json"},
+    )
+    assert r.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_duplicate_event_idempotent(client: AsyncClient):
     cust = await register_user(client, "customer")
+    rest = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
 
-    from tests.conftest import TestSessionLocal
-    from sqlalchemy import select
-    from app.models.restaurant import Restaurant
-    async with TestSessionLocal() as db:
-        result = await db.execute(select(Restaurant))
-        restaurant = result.scalars().first()
-    if not restaurant:
-        pytest.skip("No restaurant available")
-
-    resp = await create_order(client, cust["access_token"], restaurant.id)
+    resp = await create_order_request(client, cust["access_token"], rest_id)
     order = resp.json()
-
     event_id = f"evt_{uuid.uuid4().hex}"
     body, sig = make_webhook_payload(order["id"], order["total"], event_id)
 
-    r1 = await client.post("/api/payments/webhook", content=body, headers={"X-Signature": sig, "Content-Type": "application/json"})
+    r1 = await client.post("/api/payments/webhook", content=body,
+                            headers={"X-Signature": sig, "Content-Type": "application/json"})
     assert r1.status_code == 200
 
-    # Resend same event (must rebuild signature with same timestamp — use mock_pay instead)
-    r2 = await client.post("/api/payments/webhook", content=body, headers={"X-Signature": sig, "Content-Type": "application/json"})
-    # Second call should be rejected due to stale timestamp unless sent immediately
-    # Due to timing, just check it doesn't create a duplicate
+    # Second send with same timestamp sig — will be stale after a second
+    # Instead: check DB directly for duplicate count
+    from tests.conftest import _make_engine
+    from sqlalchemy import select, func
     from app.models.payment import PaymentEvent
-    async with TestSessionLocal() as db:
-        from sqlalchemy import func
-        count = (await db.execute(
-            select(func.count(PaymentEvent.id)).where(PaymentEvent.id == event_id)
-        )).scalar()
-    assert count == 1  # Only one event record
+    engine, sf = _make_engine()
+    try:
+        async with sf() as db:
+            count = (await db.execute(
+                select(func.count(PaymentEvent.id)).where(PaymentEvent.id == event_id)
+            )).scalar()
+    finally:
+        await engine.dispose()
+    assert count == 1, f"Expected 1 payment event record, found {count}"
 
 
 @pytest.mark.asyncio
-async def test_missing_signature_rejected(client: AsyncClient):
-    body = json.dumps({"id": "x", "type": "payment.succeeded", "data": {"order_id": "y", "amount": 100}}).encode()
-    resp = await client.post("/api/payments/webhook", content=body, headers={"Content-Type": "application/json"})
-    assert resp.status_code == 401
+async def test_parallel_duplicate_events_one_effect(client: AsyncClient):
+    """20 parallel sends of the same event ID → exactly 1 PaymentEvent row."""
+    cust = await register_user(client, "customer")
+    rest = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
+
+    resp = await create_order_request(client, cust["access_token"], rest_id)
+    order = resp.json()
+    event_id = f"evt_par_{uuid.uuid4().hex}"
+    body, sig = make_webhook_payload(order["id"], order["total"], event_id)
+
+    tasks = [
+        client.post("/api/payments/webhook", content=body,
+                    headers={"X-Signature": sig, "Content-Type": "application/json"})
+        for _ in range(20)
+    ]
+    responses = await asyncio.gather(*tasks, return_exceptions=True)
+    successes = [r for r in responses if not isinstance(r, Exception) and r.status_code == 200]
+    assert len(successes) >= 1, "At least one webhook call must succeed"
+
+    from tests.conftest import _make_engine
+    from sqlalchemy import select, func
+    from app.models.payment import PaymentEvent
+    engine, sf = _make_engine()
+    try:
+        async with sf() as db:
+            count = (await db.execute(
+                select(func.count(PaymentEvent.id)).where(PaymentEvent.id == event_id)
+            )).scalar()
+    finally:
+        await engine.dispose()
+    assert count == 1, f"Expected exactly 1 PaymentEvent row, got {count}"
 
 
 @pytest.mark.asyncio
 async def test_amount_mismatch_rejected(client: AsyncClient):
-    """Payment amount that doesn't match order total should be rejected."""
     cust = await register_user(client, "customer")
+    rest = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
 
-    from tests.conftest import TestSessionLocal
-    from sqlalchemy import select
-    from app.models.restaurant import Restaurant
-    async with TestSessionLocal() as db:
-        result = await db.execute(select(Restaurant))
-        restaurant = result.scalars().first()
-    if not restaurant:
-        pytest.skip("No restaurant available")
-
-    resp = await create_order(client, cust["access_token"], restaurant.id)
+    resp = await create_order_request(client, cust["access_token"], rest_id)
     order = resp.json()
 
-    # Wrong amount
-    body, sig = make_webhook_payload(order["id"], order["total"] + 100)
-    pay_resp = await client.post(
-        "/api/payments/webhook",
-        content=body,
-        headers={"X-Signature": sig, "Content-Type": "application/json"},
-    )
-    assert pay_resp.status_code == 422
+    body, sig = make_webhook_payload(order["id"], order["total"] + 1)
+    r = await client.post("/api/payments/webhook", content=body,
+                           headers={"X-Signature": sig, "Content-Type": "application/json"})
+    assert r.status_code == 422, r.text
 
 
 @pytest.mark.asyncio
 async def test_payment_for_cancelled_order_flagged(client: AsyncClient):
-    """Payment for cancelled order is stored and flagged for refund."""
     cust = await register_user(client, "customer")
+    rest = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
 
-    from tests.conftest import TestSessionLocal
-    from sqlalchemy import select
-    from app.models.restaurant import Restaurant
-    async with TestSessionLocal() as db:
-        result = await db.execute(select(Restaurant))
-        restaurant = result.scalars().first()
-    if not restaurant:
-        pytest.skip("No restaurant available")
-
-    resp = await create_order(client, cust["access_token"], restaurant.id)
+    resp = await create_order_request(client, cust["access_token"], rest_id)
     order = resp.json()
 
-    # Cancel order
+    # Cancel first
     await client.post(
         f"/api/orders/{order['id']}/status",
         headers={"Authorization": f"Bearer {cust['access_token']}"},
@@ -183,25 +205,26 @@ async def test_payment_for_cancelled_order_flagged(client: AsyncClient):
 
     # Now pay
     body, sig = make_webhook_payload(order["id"], order["total"])
-    pay_resp = await client.post(
-        "/api/payments/webhook",
-        content=body,
-        headers={"X-Signature": sig, "Content-Type": "application/json"},
-    )
-    assert pay_resp.status_code == 200
+    r = await client.post("/api/payments/webhook", content=body,
+                           headers={"X-Signature": sig, "Content-Type": "application/json"})
+    assert r.status_code == 200
 
-    # Order should still be CANCELLED
-    order_resp = await client.get(
-        f"/api/orders/{order['id']}",
-        headers={"Authorization": f"Bearer {cust['access_token']}"},
-    )
-    assert order_resp.json()["status"] == "CANCELLED"
+    # Order stays CANCELLED
+    r2 = await client.get(f"/api/orders/{order['id']}",
+                           headers={"Authorization": f"Bearer {cust['access_token']}"})
+    assert r2.json()["status"] == "CANCELLED"
 
-    # Payment event should be flagged
+    # PaymentEvent flagged_for_refund
+    from tests.conftest import _make_engine
+    from sqlalchemy import select
     from app.models.payment import PaymentEvent
-    async with TestSessionLocal() as db:
-        events = (await db.execute(
-            select(PaymentEvent).where(PaymentEvent.order_id == order["id"])
-        )).scalars().all()
+    engine, sf = _make_engine()
+    try:
+        async with sf() as db:
+            events = (await db.execute(
+                select(PaymentEvent).where(PaymentEvent.order_id == order["id"])
+            )).scalars().all()
+    finally:
+        await engine.dispose()
     assert len(events) == 1
     assert events[0].flagged_for_refund is True

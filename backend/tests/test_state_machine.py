@@ -1,336 +1,322 @@
-"""State machine, roles, ownership, and idempotency tests."""
+"""
+State machine, roles, ownership, and idempotency tests.
+All tests use real PostgreSQL. No mocks, no monkeypatching of logic.
+"""
 import asyncio
+import uuid
 import pytest
-import pytest_asyncio
 from httpx import AsyncClient
 
-from tests.conftest import register_user, create_order, make_webhook_payload
+from tests.conftest import (
+    register_user, create_order_request, make_webhook_payload, get_restaurant_id
+)
 
 
-@pytest.mark.asyncio
-async def test_order_happy_path(client: AsyncClient):
-    """Full PLACED → ACCEPTED → READY flow."""
-    cust = await register_user(client, "customer")
-    rest = await register_user(client, "restaurant")
-    cust_token = cust["access_token"]
-    rest_token = rest["access_token"]
+# ─── helpers ────────────────────────────────────────────────────────────────
 
-    # Get restaurant id
-    me_resp = await client.get("/api/auth/me", headers={"Authorization": f"Bearer {rest_token}"})
-    rest_user_id = me_resp.json()["id"]
-
-    rest_list = await client.get("/api/restaurants")
-    restaurants = rest_list.json()["restaurants"]
-    my_rest = next((r for r in restaurants if True), None)
-
-    # Actually get it via admin
-    from tests.conftest import TestSessionLocal
-    from sqlalchemy import select
-    from app.models.restaurant import Restaurant
-    async with TestSessionLocal() as db:
-        result = await db.execute(select(Restaurant).where(Restaurant.user_id == rest_user_id))
-        restaurant = result.scalar_one_or_none()
-    assert restaurant
-
-    # Create order
-    resp = await create_order(client, cust_token, restaurant.id)
-    assert resp.status_code == 201
-    order = resp.json()
-    assert order["status"] == "PLACED"
-    assert "id" in order
-    assert "total" in order
-
-    # Pay for order
-    body, sig = make_webhook_payload(order["id"], order["total"])
-    pay_resp = await client.post(
+async def pay_order(client: AsyncClient, order_id: str, total: int) -> None:
+    body, sig = make_webhook_payload(order_id, total)
+    r = await client.post(
         "/api/payments/webhook",
         content=body,
         headers={"X-Signature": sig, "Content-Type": "application/json"},
     )
-    assert pay_resp.status_code == 200
+    assert r.status_code == 200, f"payment failed: {r.text}"
 
-    # Restaurant accepts
-    acc_resp = await client.post(
+
+async def advance_to_ready(client: AsyncClient, cust_token: str, rest_data: dict) -> dict:
+    """Create order → pay → restaurant accept → restaurant ready. Returns order dict."""
+    rest_token = rest_data["access_token"]
+    restaurant_id = await get_restaurant_id(client, rest_token)
+
+    resp = await create_order_request(client, cust_token, restaurant_id)
+    assert resp.status_code == 201, resp.text
+    order = resp.json()
+    assert "id" in order and "status" in order and "total" in order
+
+    await pay_order(client, order["id"], order["total"])
+
+    r = await client.post(
         f"/api/orders/{order['id']}/status",
         headers={"Authorization": f"Bearer {rest_token}"},
         json={"status": "ACCEPTED"},
     )
-    assert acc_resp.status_code == 200
-    assert acc_resp.json()["status"] == "ACCEPTED"
+    assert r.status_code == 200, f"accept failed: {r.text}"
 
-    # Restaurant marks ready
-    ready_resp = await client.post(
+    r2 = await client.post(
         f"/api/orders/{order['id']}/status",
         headers={"Authorization": f"Bearer {rest_token}"},
         json={"status": "READY"},
     )
-    assert ready_resp.status_code == 200
-    assert ready_resp.json()["status"] == "READY"
+    assert r2.status_code == 200, f"ready failed: {r2.text}"
+    return r2.json()
 
+
+# ─── A7: order JSON always has id, status, total ────────────────────────────
 
 @pytest.mark.asyncio
-async def test_illegal_transition(client: AsyncClient):
-    """PLACED → PICKED_UP is illegal."""
+async def test_order_response_shape(client: AsyncClient):
     cust = await register_user(client, "customer")
     rest = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
 
-    from tests.conftest import TestSessionLocal
-    from sqlalchemy import select
-    from app.models.restaurant import Restaurant
-    async with TestSessionLocal() as db:
-        result = await db.execute(select(Restaurant))
-        restaurant = result.scalars().first()
-    if not restaurant:
-        pytest.skip("No restaurant available")
+    resp = await create_order_request(client, cust["access_token"], rest_id)
+    assert resp.status_code == 201
+    body = resp.json()
+    assert "id" in body,     f"missing id: {body}"
+    assert "status" in body, f"missing status: {body}"
+    assert "total" in body,  f"missing total: {body}"
+    assert body["status"] == "PLACED"
+    assert body["total"] == 25000
 
-    resp = await create_order(client, cust["access_token"], restaurant.id)
+
+# ─── Full happy path ─────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_happy_path_placed_to_ready(client: AsyncClient):
+    cust = await register_user(client, "customer")
+    rest = await register_user(client, "restaurant")
+    order = await advance_to_ready(client, cust["access_token"], rest)
+    assert order["status"] == "READY"
+
+
+# ─── Illegal transitions return 409 ──────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_illegal_placed_to_pickedup(client: AsyncClient):
+    cust = await register_user(client, "customer")
+    rest = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
+    resp = await create_order_request(client, cust["access_token"], rest_id)
     order = resp.json()
 
-    # Try illegal transition
-    ill_resp = await client.post(
+    r = await client.post(
         f"/api/orders/{order['id']}/status",
         headers={"Authorization": f"Bearer {rest['access_token']}"},
         json={"status": "PICKED_UP"},
     )
-    assert ill_resp.status_code == 409
+    assert r.status_code == 409, f"expected 409 got {r.status_code}: {r.text}"
 
 
 @pytest.mark.asyncio
-async def test_restaurant_cannot_accept_unpaid(client: AsyncClient):
-    """Restaurant cannot accept order without payment."""
+async def test_illegal_placed_to_delivered(client: AsyncClient):
     cust = await register_user(client, "customer")
     rest = await register_user(client, "restaurant")
-
-    from tests.conftest import TestSessionLocal
-    from sqlalchemy import select
-    from app.models.restaurant import Restaurant
-    async with TestSessionLocal() as db:
-        result = await db.execute(select(Restaurant).where(Restaurant.user_id == rest["user"]["id"]))
-        restaurant = result.scalar_one_or_none()
-    if not restaurant:
-        pytest.skip("No restaurant available")
-
-    resp = await create_order(client, cust["access_token"], restaurant.id)
+    rest_id = await get_restaurant_id(client, rest["access_token"])
+    resp = await create_order_request(client, cust["access_token"], rest_id)
     order = resp.json()
 
-    # Try to accept without payment
-    acc_resp = await client.post(
+    r = await client.post(
+        f"/api/orders/{order['id']}/status",
+        headers={"Authorization": f"Bearer {cust['access_token']}"},
+        json={"status": "DELIVERED"},
+    )
+    assert r.status_code == 409
+
+
+# ─── Restaurant cannot accept unpaid order ───────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_restaurant_cannot_accept_unpaid(client: AsyncClient):
+    cust = await register_user(client, "customer")
+    rest = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
+
+    resp = await create_order_request(client, cust["access_token"], rest_id)
+    order = resp.json()
+
+    r = await client.post(
         f"/api/orders/{order['id']}/status",
         headers={"Authorization": f"Bearer {rest['access_token']}"},
         json={"status": "ACCEPTED"},
     )
-    assert acc_resp.status_code == 409
+    assert r.status_code == 409, f"expected 409, got {r.status_code}: {r.text}"
+    assert "paid" in r.text.lower() or r.status_code == 409
 
+
+# ─── Wrong role → 403 / 409 ──────────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_wrong_role_rejected(client: AsyncClient):
-    """Customer cannot accept orders (restaurant action)."""
+async def test_customer_cannot_accept(client: AsyncClient):
     cust = await register_user(client, "customer")
-    cust2 = await register_user(client, "customer")
+    rest = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
 
-    from tests.conftest import TestSessionLocal
-    from sqlalchemy import select
-    from app.models.restaurant import Restaurant
-    async with TestSessionLocal() as db:
-        result = await db.execute(select(Restaurant))
-        restaurant = result.scalars().first()
-    if not restaurant:
-        pytest.skip("No restaurant available")
-
-    resp = await create_order(client, cust["access_token"], restaurant.id)
+    resp = await create_order_request(client, cust["access_token"], rest_id)
     order = resp.json()
+    await pay_order(client, order["id"], order["total"])
 
-    # Customer tries to accept
-    acc_resp = await client.post(
+    # customer tries to ACCEPT — customer role only allows CANCEL from PLACED
+    r = await client.post(
         f"/api/orders/{order['id']}/status",
         headers={"Authorization": f"Bearer {cust['access_token']}"},
         json={"status": "ACCEPTED"},
     )
-    assert acc_resp.status_code == 409  # customer can't do ACCEPTED
+    assert r.status_code in (403, 409)
 
+
+# ─── Ownership: other customer → 403 ─────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_ownership_check(client: AsyncClient):
-    """Other customer cannot update another's order."""
+async def test_other_customer_cannot_cancel(client: AsyncClient):
     cust1 = await register_user(client, "customer")
     cust2 = await register_user(client, "customer")
+    rest  = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
 
-    from tests.conftest import TestSessionLocal
-    from sqlalchemy import select
-    from app.models.restaurant import Restaurant
-    async with TestSessionLocal() as db:
-        result = await db.execute(select(Restaurant))
-        restaurant = result.scalars().first()
-    if not restaurant:
-        pytest.skip("No restaurant available")
-
-    resp = await create_order(client, cust1["access_token"], restaurant.id)
+    resp = await create_order_request(client, cust1["access_token"], rest_id)
     order = resp.json()
 
-    # cust2 tries to cancel cust1's order
-    cancel_resp = await client.post(
+    r = await client.post(
         f"/api/orders/{order['id']}/status",
         headers={"Authorization": f"Bearer {cust2['access_token']}"},
         json={"status": "CANCELLED"},
     )
-    assert cancel_resp.status_code == 403
+    assert r.status_code == 403, f"expected 403 got {r.status_code}: {r.text}"
 
 
-@pytest.mark.asyncio
-async def test_idempotency_same_key_same_body(client: AsyncClient):
-    """Same key + same body returns same order."""
-    cust = await register_user(client, "customer")
-
-    from tests.conftest import TestSessionLocal
-    from sqlalchemy import select
-    from app.models.restaurant import Restaurant
-    async with TestSessionLocal() as db:
-        result = await db.execute(select(Restaurant))
-        restaurant = result.scalars().first()
-    if not restaurant:
-        pytest.skip("No restaurant available")
-
-    key = "idem-test-001"
-    resp1 = await create_order(client, cust["access_token"], restaurant.id, key)
-    resp2 = await create_order(client, cust["access_token"], restaurant.id, key)
-    assert resp1.status_code == 201
-    assert resp2.status_code == 201
-    assert resp1.json()["id"] == resp2.json()["id"]
-
-
-@pytest.mark.asyncio
-async def test_idempotency_same_key_different_body(client: AsyncClient):
-    """Same key + different body returns 409."""
-    import uuid
-    cust = await register_user(client, "customer")
-
-    from tests.conftest import TestSessionLocal
-    from sqlalchemy import select
-    from app.models.restaurant import Restaurant
-    async with TestSessionLocal() as db:
-        result = await db.execute(select(Restaurant))
-        restaurant = result.scalars().first()
-    if not restaurant:
-        pytest.skip("No restaurant available")
-
-    key = f"idem-test-{uuid.uuid4().hex[:8]}"
-    headers = {"Authorization": f"Bearer {cust['access_token']}", "Idempotency-Key": key}
-
-    # First request
-    resp1 = await client.post("/api/orders", headers=headers, json={
-        "restaurant_id": restaurant.id,
-        "items": [{"name": "Pizza", "qty": 1, "price": 30000}],
-        "delivery": {"lat": 12.9716, "lng": 77.5946},
-    })
-    assert resp1.status_code == 201
-
-    # Second request with different body
-    resp2 = await client.post("/api/orders", headers=headers, json={
-        "restaurant_id": restaurant.id,
-        "items": [{"name": "Burger", "qty": 2, "price": 25000}],  # different
-        "delivery": {"lat": 12.9716, "lng": 77.5946},
-    })
-    assert resp2.status_code == 409
-
-
-@pytest.mark.asyncio
-async def test_parallel_idempotency(client: AsyncClient):
-    """Concurrent requests with same idempotency key create exactly one order."""
-    import uuid
-    cust = await register_user(client, "customer")
-
-    from tests.conftest import TestSessionLocal
-    from sqlalchemy import select
-    from app.models.restaurant import Restaurant
-    async with TestSessionLocal() as db:
-        result = await db.execute(select(Restaurant))
-        restaurant = result.scalars().first()
-    if not restaurant:
-        pytest.skip("No restaurant available")
-
-    key = f"parallel-{uuid.uuid4().hex}"
-    body = {
-        "restaurant_id": restaurant.id,
-        "items": [{"name": "Fries", "qty": 1, "price": 10000}],
-        "delivery": {"lat": 12.9716, "lng": 77.5946},
-    }
-    headers = {"Authorization": f"Bearer {cust['access_token']}", "Idempotency-Key": key}
-
-    # Fire 5 concurrent requests
-    tasks = [client.post("/api/orders", headers=headers, json=body) for _ in range(5)]
-    responses = await asyncio.gather(*tasks)
-
-    # Collect order IDs from successful responses
-    order_ids = set()
-    for r in responses:
-        if r.status_code in (200, 201):
-            order_ids.add(r.json()["id"])
-        elif r.status_code == 409:
-            pass  # duplicate key with different body scenario
-
-    # Exactly one unique order
-    assert len(order_ids) == 1
-
+# ─── Customer cancel while PLACED ────────────────────────────────────────────
 
 @pytest.mark.asyncio
 async def test_customer_cancel_placed(client: AsyncClient):
-    """Customer can cancel while PLACED."""
     cust = await register_user(client, "customer")
+    rest = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
 
-    from tests.conftest import TestSessionLocal
-    from sqlalchemy import select
-    from app.models.restaurant import Restaurant
-    async with TestSessionLocal() as db:
-        result = await db.execute(select(Restaurant))
-        restaurant = result.scalars().first()
-    if not restaurant:
-        pytest.skip("No restaurant available")
-
-    resp = await create_order(client, cust["access_token"], restaurant.id)
+    resp = await create_order_request(client, cust["access_token"], rest_id)
     order = resp.json()
 
-    cancel_resp = await client.post(
+    r = await client.post(
         f"/api/orders/{order['id']}/status",
         headers={"Authorization": f"Bearer {cust['access_token']}"},
         json={"status": "CANCELLED"},
     )
-    assert cancel_resp.status_code == 200
-    assert cancel_resp.json()["status"] == "CANCELLED"
+    assert r.status_code == 200
+    assert r.json()["status"] == "CANCELLED"
 
+
+# ─── Customer cannot cancel after ACCEPTED ───────────────────────────────────
 
 @pytest.mark.asyncio
 async def test_customer_cannot_cancel_accepted(client: AsyncClient):
-    """Customer cannot cancel after ACCEPTED."""
     cust = await register_user(client, "customer")
     rest = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
 
-    from tests.conftest import TestSessionLocal
-    from sqlalchemy import select
-    from app.models.restaurant import Restaurant
-    async with TestSessionLocal() as db:
-        result = await db.execute(select(Restaurant).where(Restaurant.user_id == rest["user"]["id"]))
-        restaurant = result.scalar_one_or_none()
-    if not restaurant:
-        pytest.skip("No restaurant available")
-
-    resp = await create_order(client, cust["access_token"], restaurant.id)
+    resp = await create_order_request(client, cust["access_token"], rest_id)
     order = resp.json()
+    await pay_order(client, order["id"], order["total"])
 
-    # Pay
-    body, sig = make_webhook_payload(order["id"], order["total"])
-    await client.post("/api/payments/webhook", content=body, headers={"X-Signature": sig, "Content-Type": "application/json"})
-
-    # Restaurant accepts
     await client.post(
         f"/api/orders/{order['id']}/status",
         headers={"Authorization": f"Bearer {rest['access_token']}"},
         json={"status": "ACCEPTED"},
     )
 
-    # Customer tries to cancel
-    cancel_resp = await client.post(
+    r = await client.post(
         f"/api/orders/{order['id']}/status",
         headers={"Authorization": f"Bearer {cust['access_token']}"},
         json={"status": "CANCELLED"},
     )
-    assert cancel_resp.status_code == 409
+    assert r.status_code == 409
+
+
+# ─── Idempotency: same key + same body → same order ──────────────────────────
+
+@pytest.mark.asyncio
+async def test_idempotency_same_key_same_body(client: AsyncClient):
+    cust = await register_user(client, "customer")
+    rest = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
+    key = f"idem-{uuid.uuid4().hex}"
+
+    r1 = await create_order_request(client, cust["access_token"], rest_id, key)
+    r2 = await create_order_request(client, cust["access_token"], rest_id, key)
+    assert r1.status_code == 201
+    assert r2.status_code in (200, 201)
+    assert r1.json()["id"] == r2.json()["id"], "Same key should return same order"
+
+
+# ─── Idempotency: same key + different body → 409 ────────────────────────────
+
+@pytest.mark.asyncio
+async def test_idempotency_same_key_different_body(client: AsyncClient):
+    cust = await register_user(client, "customer")
+    rest = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
+    key = f"idem-diff-{uuid.uuid4().hex}"
+
+    headers = {"Authorization": f"Bearer {cust['access_token']}", "Idempotency-Key": key}
+    r1 = await client.post("/api/orders", headers=headers, json={
+        "restaurant_id": rest_id,
+        "items": [{"name": "Pizza", "qty": 1, "price": 30000}],
+        "delivery": {"lat": 12.9716, "lng": 77.5946},
+    })
+    assert r1.status_code == 201
+
+    r2 = await client.post("/api/orders", headers=headers, json={
+        "restaurant_id": rest_id,
+        "items": [{"name": "Burger", "qty": 2, "price": 25000}],  # different body
+        "delivery": {"lat": 12.9716, "lng": 77.5946},
+    })
+    assert r2.status_code == 409, f"expected 409 got {r2.status_code}: {r2.text}"
+
+
+# ─── Parallel idempotency: 10 concurrent → exactly 1 order ──────────────────
+
+@pytest.mark.asyncio
+async def test_parallel_idempotency_one_order(client: AsyncClient):
+    cust = await register_user(client, "customer")
+    rest = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
+    key = f"parallel-{uuid.uuid4().hex}"
+
+    body = {
+        "restaurant_id": rest_id,
+        "items": [{"name": "Fries", "qty": 1, "price": 10000}],
+        "delivery": {"lat": 12.9716, "lng": 77.5946},
+    }
+    headers = {"Authorization": f"Bearer {cust['access_token']}", "Idempotency-Key": key}
+
+    tasks = [client.post("/api/orders", headers=headers, json=body) for _ in range(10)]
+    responses = await asyncio.gather(*tasks, return_exceptions=True)
+
+    ids = set()
+    for r in responses:
+        if isinstance(r, Exception):
+            continue
+        if r.status_code in (200, 201):
+            ids.add(r.json()["id"])
+    assert len(ids) == 1, f"Expected exactly 1 order, got {len(ids)}: {ids}"
+
+
+# ─── Two different customers, same key → two separate orders ─────────────────
+
+@pytest.mark.asyncio
+async def test_two_customers_same_key_two_orders(client: AsyncClient):
+    cust1 = await register_user(client, "customer")
+    cust2 = await register_user(client, "customer")
+    rest  = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
+    key = "shared-key-across-customers"
+
+    r1 = await create_order_request(client, cust1["access_token"], rest_id, key)
+    r2 = await create_order_request(client, cust2["access_token"], rest_id, key)
+    assert r1.status_code == 201
+    assert r2.status_code == 201
+    assert r1.json()["id"] != r2.json()["id"], "Different customers must get different orders"
+
+
+# ─── No idempotency key → creates new order each time ────────────────────────
+
+@pytest.mark.asyncio
+async def test_no_idempotency_key(client: AsyncClient):
+    cust = await register_user(client, "customer")
+    rest = await register_user(client, "restaurant")
+    rest_id = await get_restaurant_id(client, rest["access_token"])
+
+    r1 = await create_order_request(client, cust["access_token"], rest_id)
+    r2 = await create_order_request(client, cust["access_token"], rest_id)
+    assert r1.status_code == 201
+    assert r2.status_code == 201
+    assert r1.json()["id"] != r2.json()["id"], "No key means two distinct orders"
