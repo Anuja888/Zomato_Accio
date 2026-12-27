@@ -9,9 +9,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-# Write startup script inline to avoid CRLF issues from Windows
-RUN printf '#!/bin/sh\nset -e\necho "Running setup..."\npython setup_db.py\necho "Running seed..."\npython seed.py || echo "Seed skipped"\necho "Starting server..."\nexec uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1\n' > /start.sh && chmod +x /start.sh
-
 EXPOSE 8000
 
-CMD ["/bin/sh", "/start.sh"]
+# Use $PORT if set (Railway), otherwise 8000 (Render/local)
+CMD ["sh", "-c", "python setup_db.py && python seed.py || true && uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1"]

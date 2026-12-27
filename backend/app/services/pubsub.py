@@ -18,12 +18,11 @@ async def publish_order_event(order_id: str, event: dict) -> None:
 async def subscribe_order_events(order_id: str) -> AsyncGenerator[dict, None]:
     """Async generator yielding events for the given order."""
     import redis.asyncio as aioredis
-    r = aioredis.from_url(
-        settings.REDIS_URL,
-        encoding="utf-8",
-        decode_responses=True,
-        ssl_cert_reqs=None,
-    )
+    url = settings.REDIS_URL
+    kwargs = {"encoding": "utf-8", "decode_responses": True}
+    if url.startswith("rediss://"):
+        kwargs["ssl_cert_reqs"] = None
+    r = aioredis.from_url(url, **kwargs)
     pubsub = r.pubsub()
     channel = f"{CHANNEL_PREFIX}{order_id}"
     await pubsub.subscribe(channel)
