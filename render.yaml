@@ -4,6 +4,7 @@ services:
     env: docker
     dockerfilePath: ./backend/Dockerfile
     dockerContext: ./backend
+    plan: starter
     envVars:
       - key: DATABASE_URL
         fromDatabase:
@@ -22,11 +23,17 @@ services:
         value: "true"
       - key: ADMIN_EMAIL
         value: admin@tomato.live
-      # ADMIN_PASSWORD must be set manually in Render dashboard — never committed
+      # ADMIN_PASSWORD: set manually in Render dashboard. Never committed.
       - key: APP_ENV
         value: production
       - key: CORS_ORIGINS
-        value: '["https://tomato-live.onrender.com","https://tomato-live-frontend.onrender.com"]'
+        value: '["https://tomato-live-api.onrender.com","https://tomato-live-frontend.onrender.com","https://tomato-live.onrender.com","*"]'
+      - key: DISPATCH_RADIUS_KM
+        value: "5.0"
+      - key: OFFER_TIMEOUT_SECONDS
+        value: "30"
+      - key: RIDER_OFFLINE_TIMEOUT_SECONDS
+        value: "60"
     healthCheckPath: /health
 
   - type: web
@@ -34,6 +41,7 @@ services:
     env: docker
     dockerfilePath: ./frontend/Dockerfile
     dockerContext: ./frontend
+    plan: free
     buildArgs:
       - key: VITE_API_URL
         value: https://tomato-live-api.onrender.com/api

@@ -7,6 +7,14 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/tomato_live"
     REDIS_URL: str = "redis://localhost:6379/0"
 
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        # Render provides postgresql:// — convert to asyncpg driver
+        if self.DATABASE_URL.startswith("postgresql://") and "+asyncpg" not in self.DATABASE_URL:
+            object.__setattr__(self, 'DATABASE_URL', self.DATABASE_URL.replace("postgresql://", "postgresql+asyncpg://", 1))
+        elif self.DATABASE_URL.startswith("postgres://"):
+            object.__setattr__(self, 'DATABASE_URL', self.DATABASE_URL.replace("postgres://", "postgresql+asyncpg://", 1))
+
     JWT_SECRET: str = "tomato-live-dev-secret-change-in-prod"
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 1440
