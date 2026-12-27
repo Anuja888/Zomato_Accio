@@ -3,47 +3,65 @@
 @tailwind utilities;
 
 @layer base {
+  * { box-sizing: border-box; }
   body {
-    @apply bg-bg text-white font-sans;
+    @apply bg-bg text-white font-sans antialiased;
+    background-color: #0D0A0E;
   }
-
-  ::-webkit-scrollbar {
-    width: 6px;
-  }
-
-  ::-webkit-scrollbar-track {
-    @apply bg-card;
-  }
-
-  ::-webkit-scrollbar-thumb {
-    @apply bg-border rounded-full;
-  }
+  ::-webkit-scrollbar { width: 5px; height: 5px; }
+  ::-webkit-scrollbar-track { background: #17141A; }
+  ::-webkit-scrollbar-thumb { background: #2A252E; border-radius: 9999px; }
 }
 
 @layer components {
   .btn-primary {
-    @apply bg-primary hover:bg-red-700 text-white font-semibold px-5 py-2.5 rounded-lg transition-all duration-200;
+    @apply bg-primary hover:bg-red-700 active:scale-95 text-white font-semibold px-5 py-2.5 rounded-lg transition-all duration-150 inline-flex items-center justify-center gap-2;
   }
-
   .btn-secondary {
-    @apply bg-transparent border border-border hover:border-primary text-white font-semibold px-5 py-2.5 rounded-lg transition-all duration-200;
+    @apply bg-transparent border border-[#2A252E] hover:border-primary/60 text-white font-semibold px-5 py-2.5 rounded-lg transition-all duration-150 inline-flex items-center justify-center gap-2;
   }
-
   .card {
-    @apply bg-card border border-border rounded-xl p-5;
+    @apply bg-[#17141A] border border-[#2A252E] rounded-xl p-5;
   }
-
   .input {
-    @apply bg-bg border border-border rounded-lg px-4 py-2.5 text-white placeholder-muted focus:outline-none focus:border-primary transition-colors w-full;
+    @apply bg-[#0D0A0E] border border-[#2A252E] rounded-lg px-4 py-2.5 text-white placeholder-[#A8A3AD] focus:outline-none focus:border-primary/70 focus:ring-1 focus:ring-primary/30 transition-all w-full text-sm;
   }
-
   .badge {
-    @apply inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium;
+    @apply inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium;
+  }
+  .sidebar-link {
+    @apply w-full text-left px-3 py-2.5 rounded-lg text-sm flex items-center gap-3 transition-colors cursor-pointer;
+  }
+  .sidebar-link.active {
+    @apply bg-primary/20 text-white font-semibold;
+  }
+  .sidebar-link:not(.active) {
+    @apply text-[#A8A3AD] hover:text-white hover:bg-white/5;
   }
 }
 
-/* Leaflet map dark override */
+/* Leaflet dark */
 .leaflet-container {
-  background: #17141A;
+  background: #1a1620 !important;
   border-radius: 12px;
+}
+.leaflet-tile {
+  filter: brightness(0.6) saturate(0.5);
+}
+.leaflet-control-zoom a {
+  background: #17141A !important;
+  color: #fff !important;
+  border-color: #2A252E !important;
+}
+
+/* SSE pulse dot */
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+.pulse-dot { animation: pulse-dot 1.5s ease-in-out infinite; }
+
+/* Countdown timer */
+@keyframes countdown-red {
+  to { color: #E11D2E; }
 }
