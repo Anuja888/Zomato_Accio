@@ -2,12 +2,11 @@ from pydantic_settings import BaseSettings
 from typing import List
 import json
 import os
+import sys
 
 
 class Settings(BaseSettings):
-    # Railway injects DATABASE_URL as postgresql:// or DATABASE_URL directly
-    # Also check RAILWAY_ prefixed vars
-    DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/tomato_live"
+    DATABASE_URL: str = ""
     REDIS_URL: str = "redis://localhost:6379/0"
 
     JWT_SECRET: str = "tomato-live-dev-secret-change-in-prod"
@@ -30,27 +29,30 @@ class Settings(BaseSettings):
     CORS_ORIGINS: str = '["*"]'
 
     def model_post_init(self, __context):
-        # Railway provides DATABASE_URL as postgres:// or postgresql://
-        # Also check RAILWAY_DATABASE_URL, DATABASE_PUBLIC_URL etc.
+        # Collect DATABASE_URL from any Railway variable name
         db = (
             os.environ.get("DATABASE_URL") or
             os.environ.get("DATABASE_PRIVATE_URL") or
             os.environ.get("DATABASE_PUBLIC_URL") or
-            os.environ.get("RAILWAY_DATABASE_URL") or
-            self.DATABASE_URL
+            ""
         )
+        if not db:
+            print("FATAL: No DATABASE_URL found in environment. Add Postgres plugin to Railway.", flush=True)
+            sys.exit(1)
+
+        # Normalize to asyncpg driver
         if db.startswith("postgres://"):
             db = db.replace("postgres://", "postgresql+asyncpg://", 1)
         elif db.startswith("postgresql://") and "+asyncpg" not in db:
             db = db.replace("postgresql://", "postgresql+asyncpg://", 1)
         object.__setattr__(self, "DATABASE_URL", db)
 
-        # Railway Redis: check REDIS_URL or REDIS_PRIVATE_URL
+        # Collect REDIS_URL
         redis = (
             os.environ.get("REDIS_URL") or
             os.environ.get("REDIS_PRIVATE_URL") or
             os.environ.get("REDIS_PUBLIC_URL") or
-            self.REDIS_URL
+            "redis://localhost:6379/0"
         )
         object.__setattr__(self, "REDIS_URL", redis)
 
