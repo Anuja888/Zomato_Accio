@@ -14,7 +14,8 @@ async def get_redis() -> aioredis.Redis:
             encoding="utf-8",
             decode_responses=True,
             max_connections=100,
-            ssl_cert_reqs=None,  # Render Redis uses self-signed cert
+            # Only TLS connections accept ssl_cert_reqs (self-signed cert)
+            **({"ssl_cert_reqs": None} if redis_url.startswith("rediss://") else {}),
         )
     return _redis_pool
 
