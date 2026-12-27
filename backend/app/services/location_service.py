@@ -50,25 +50,44 @@ async def find_nearest_riders(lat: float, lng: float, radius_km: float, exclude_
     cutoff = now - settings.RIDER_OFFLINE_TIMEOUT_SECONDS
 
     # Get recently-seen rider IDs
-    online_riders = await r.zrangebyscore(LAST_SEEN_KEY, cutoff, "+inf")
+    online_riders = set(await r.zrangebyscore(LAST_SEEN_KEY, cutoff, "+inf"))
     if not online_riders:
         return []
 
-    # GEO radius search
-    results = await r.georadius(
-        GEO_KEY, lng, lat, radius_km, unit="km",
-        withcoord=False, withdist=True, sort="ASC", count=50
-    )
-    # results: list of [rider_id, distance_str]
+    # Try GEO radius search
     out = []
-    for item in results:
-        rid = item[0]
-        dist = float(item[1])
-        if rid not in online_riders:
-            continue
-        if exclude_ids and rid in exclude_ids:
-            continue
-        out.append({"rider_id": rid, "distance_km": dist})
+    try:
+        results = await r.georadius(
+            GEO_KEY, lng, lat, radius_km, unit="km",
+            withcoord=False, withdist=True, sort="ASC", count=50
+        )
+        for item in results:
+            rid = item[0]
+            dist = float(item[1])
+            if rid not in online_riders:
+                continue
+            if exclude_ids and rid in exclude_ids:
+                continue
+            out.append({"rider_id": rid, "distance_km": dist})
+    except Exception:
+        # Fallback for fakeredis / environments without GEORADIUS:
+        # return all online riders with estimated distance
+        from haversine import haversine, Unit
+        for rid in online_riders:
+            if exclude_ids and rid in exclude_ids:
+                continue
+            loc_data = await r.hgetall(f"{RIDER_LOC_PREFIX}{rid}")
+            if not loc_data:
+                continue
+            try:
+                rlat, rlng = float(loc_data["lat"]), float(loc_data["lng"])
+                dist = haversine((lat, lng), (rlat, rlng), unit=Unit.KILOMETERS)
+                if dist <= radius_km:
+                    out.append({"rider_id": rid, "distance_km": round(dist, 3)})
+            except Exception:
+                continue
+        out.sort(key=lambda x: x["distance_km"])
+
     return out
 
 

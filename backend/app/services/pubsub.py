@@ -1,21 +1,23 @@
 """Redis pub/sub for SSE events."""
-import json
 import asyncio
-from app.core.redis import get_redis
+import json
+from typing import AsyncGenerator
+
+from app.core.config import settings
 
 CHANNEL_PREFIX = "order:events:"
 
 
 async def publish_order_event(order_id: str, event: dict) -> None:
+    from app.core.redis import get_redis
     r = await get_redis()
     channel = f"{CHANNEL_PREFIX}{order_id}"
     await r.publish(channel, json.dumps(event))
 
 
-async def subscribe_order_events(order_id: str):
+async def subscribe_order_events(order_id: str) -> AsyncGenerator[dict, None]:
     """Async generator yielding events for the given order."""
     import redis.asyncio as aioredis
-    from app.core.config import settings
     r = aioredis.from_url(settings.REDIS_URL, encoding="utf-8", decode_responses=True)
     pubsub = r.pubsub()
     channel = f"{CHANNEL_PREFIX}{order_id}"
