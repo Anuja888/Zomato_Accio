@@ -36,16 +36,16 @@ class Settings(BaseSettings):
             os.environ.get("DATABASE_PUBLIC_URL") or
             ""
         )
-        if not db:
-            print("FATAL: No DATABASE_URL found in environment. Add Postgres plugin to Railway.", flush=True)
-            sys.exit(1)
 
-        # Normalize to asyncpg driver
+        # Normalize to asyncpg driver (don't crash if empty — lifespan will handle it)
         if db.startswith("postgres://"):
             db = db.replace("postgres://", "postgresql+asyncpg://", 1)
         elif db.startswith("postgresql://") and "+asyncpg" not in db:
             db = db.replace("postgresql://", "postgresql+asyncpg://", 1)
-        object.__setattr__(self, "DATABASE_URL", db)
+
+        if db:
+            object.__setattr__(self, "DATABASE_URL", db)
+        # If still empty, leave as "" — lifespan will log the error clearly
 
         # Collect REDIS_URL
         redis = (

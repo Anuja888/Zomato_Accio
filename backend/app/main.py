@@ -40,11 +40,16 @@ async def lifespan(app: FastAPI):
     global _dispatch_task
     logger.info("Starting Tomato Live API")
 
-    # Create all tables (checkfirst=True — safe on existing DB)
+    if not settings.DATABASE_URL:
+        logger.error("DATABASE_URL is empty — check Railway variables. /health will respond but all DB endpoints will fail.")
+        yield
+        return
+
+    # Create all tables
     async with engine.begin() as conn:
         await conn.run_sync(lambda c: Base.metadata.create_all(c, checkfirst=True))
 
-    # Ensure rider_assigned_at column exists (migration safety)
+    # Ensure rider_assigned_at column exists
     from sqlalchemy import text
     async with engine.begin() as conn:
         try:
@@ -54,19 +59,13 @@ async def lifespan(app: FastAPI):
         except Exception:
             pass
 
-    # Seed admin user
     await _seed_admin()
-
-    # Warm Redis connection
     await get_redis()
-
-    # Start async dispatch worker
     _dispatch_task = asyncio.create_task(dispatch_loop())
     logger.info("Dispatch worker started")
 
     yield
 
-    # Shutdown
     if _dispatch_task:
         _dispatch_task.cancel()
         try:
@@ -136,11 +135,11 @@ app.include_router(eval_router,        prefix=API)
 app.include_router(restaurants_router, prefix=API)
 
 
-@app.get("/")
-async def root():
-    return {"name": "Tomato Live API", "version": "1.0.0", "docs": "/docs", "status": "ok"}
-
-
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.get("/")
+async def root():
+    return {"name": "Tomato Live API", "version": "1.0.0", "docs": "/docs", "status": "ok"}
