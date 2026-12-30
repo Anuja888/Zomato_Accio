@@ -29,32 +29,27 @@ class Settings(BaseSettings):
     CORS_ORIGINS: str = '["*"]'
 
     def model_post_init(self, __context):
-        # Collect DATABASE_URL from any Railway variable name
-        db = (
-            os.environ.get("DATABASE_URL") or
+        # Fix DATABASE_URL — normalize driver prefix
+        db = self.DATABASE_URL or (
             os.environ.get("DATABASE_PRIVATE_URL") or
             os.environ.get("DATABASE_PUBLIC_URL") or
             ""
         )
-
-        # Normalize to asyncpg driver (don't crash if empty — lifespan will handle it)
         if db.startswith("postgres://"):
             db = db.replace("postgres://", "postgresql+asyncpg://", 1)
         elif db.startswith("postgresql://") and "+asyncpg" not in db:
             db = db.replace("postgresql://", "postgresql+asyncpg://", 1)
-
         if db:
             object.__setattr__(self, "DATABASE_URL", db)
-        # If still empty, leave as "" — lifespan will log the error clearly
 
-        # Collect REDIS_URL
-        redis = (
-            os.environ.get("REDIS_URL") or
-            os.environ.get("REDIS_PRIVATE_URL") or
-            os.environ.get("REDIS_PUBLIC_URL") or
-            "redis://localhost:6379/0"
-        )
-        object.__setattr__(self, "REDIS_URL", redis)
+        # Fix REDIS_URL — only override if current value is empty
+        if not self.REDIS_URL:
+            redis = (
+                os.environ.get("REDIS_PRIVATE_URL") or
+                os.environ.get("REDIS_PUBLIC_URL") or
+                "redis://localhost:6379/0"
+            )
+            object.__setattr__(self, "REDIS_URL", redis)
 
     def get_cors_origins(self) -> List[str]:
         try:
